@@ -29,9 +29,11 @@ unsigned long blueHighSince = 0;  // 藍牙維持 HIGH 的起始時間
 unsigned long lastAutoUnlockAt = 0;
 unsigned long lastAutoLockAt = 0;
 
-const unsigned long BLUE_STABLE_MS = 1500UL;            // 藍牙需穩定 HIGH 1.5 秒
-const unsigned long AUTO_LOCK_COOLDOWN_MS = 5000UL;     // 自動解鎖後至少 5 秒才可自動鎖門
-const unsigned long AUTO_UNLOCK_COOLDOWN_MS = 5000UL;   // 自動鎖門後至少 5 秒才可自動解鎖
+const unsigned long BLUE_STABLE_MS = 1500UL; // 藍牙需穩定 HIGH 1.5 秒
+const unsigned long AUTO_LOCK_COOLDOWN_MS =
+    5000UL; // 自動解鎖後至少 5 秒才可自動鎖門
+const unsigned long AUTO_UNLOCK_COOLDOWN_MS =
+    5000UL; // 自動鎖門後至少 5 秒才可自動解鎖
 
 // --- 新增設定變數 ---
 Preferences preferences;
@@ -47,7 +49,7 @@ String pref_device_id = DEVICE_ID;
 // ====== OwnTracks/Command 設定 ======
 String topic_cmd = "owntracks/" + pref_user_id + "/" + pref_device_id;
 
-int open_window_delay = 3000;
+int open_window_delay = 1500;
 int close_window_delay = 5000;
 
 // --- AP 模式變數 ---
@@ -197,7 +199,12 @@ void callback(char *topic, byte *payload, unsigned int length) {
   } else if (msg.indexOf("window_close") != -1) {
     closeWindow();
   } else if (msg.indexOf("wake-ap") != -1) {
+    Serial.println("收到 wake-ap 指令，準備執行 startAP()...");
     startAP();
+  } else if (msg.indexOf("reset") != -1) {
+    Serial.println("收到重啟指令，準備執行 ESP.restart()...");
+    delay(100);
+    ESP.restart();
   }
 }
 
@@ -220,11 +227,10 @@ void checkPinStates() {
       // 確認為 HIGH→LOW 真實斷線
       if (lastBlueState == HIGH && currentBlue == LOW) {
         Serial.println("藍牙斷線確認");
-        if (autoUnlockTriggered && (now - lastAutoUnlockAt >= AUTO_LOCK_COOLDOWN_MS)) {
+        if (autoUnlockTriggered &&
+            (now - lastAutoUnlockAt >= AUTO_LOCK_COOLDOWN_MS)) {
           Serial.println("藍牙斷線，自動鎖門...");
           lockDoor();
-          lastAutoLockAt = millis();
-          preAct = 0;
           autoUnlockTriggered = false;
         } else if (autoUnlockTriggered) {
           Serial.println("略過自動鎖門：仍在自動解鎖冷卻時間內");
@@ -245,7 +251,6 @@ void checkPinStates() {
           blueHighSince > 0 && (now - blueHighSince >= BLUE_STABLE_MS) &&
           (now - lastAutoLockAt >= AUTO_UNLOCK_COOLDOWN_MS)) {
         unlockDoor();
-        lastAutoUnlockAt = millis();
         autoUnlockTriggered = true;
         // 避免連續觸發
         delay(2000);
@@ -367,6 +372,7 @@ void unlockDoor() {
   is_acting = true;
   Serial.println("open door..");
   preAct = 1;
+  lastAutoUnlockAt = millis();
   digitalWrite(POWER_PIN, HIGH);
   delay(100);
   digitalWrite(RELAY_PIN_OPEN, LOW);
@@ -386,6 +392,8 @@ void lockDoor() {
   is_acting = true;
   Serial.println("lock door");
   preAct = 0;
+  lastAutoLockAt = millis();
+  autoUnlockTriggered = true;
   digitalWrite(POWER_PIN, HIGH);
   delay(100);
   digitalWrite(RELAY_PIN_LOCK, LOW);
@@ -486,7 +494,7 @@ void loadSettings() {
   pref_mqtt_pass = preferences.getString("m_pass", MQTT_PASS);
   pref_user_id = preferences.getString("u_id", USER_ID);
   pref_device_id = preferences.getString("d_id", DEVICE_ID);
-  open_window_delay = preferences.getInt("ow_delay", 3000);
+  open_window_delay = preferences.getInt("ow_delay", 1500);
   close_window_delay = preferences.getInt("cw_delay", 5000);
   preferences.end();
 
