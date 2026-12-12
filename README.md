@@ -19,21 +19,25 @@
   - `window_open`：遠程開車窗
   - `key_on`：啟用鑰匙連結，實現真正免帶鑰匙
   - `key_off`：停用鑰匙連結
-  
-- **OBD 數據轉發**：
-  - **WebSocket Server**：開啟於 Port 81，接收本地數據輸入。
-  - **MQTT 轉發**：將收到的數據轉發至獨立的 OBD MQTT 頻道（owntracks/mt/obd）。
-  - **獨立運作**：使用獨立的 MQTT 客戶端，確保數據傳輸不影響核心車控功能。
+  - `wake-ap`：重新開啟 AP 設定模式（10 分鐘）
+  - `reset`：遠端重啟 ESP32
+
 - **本地智能感測**：
   - ACC 狀態監測（發動/熄火檢測）
   - 藍牙連接狀態檢測
-  - 人體/敲擊傳感器檢測
 
 - **自動化邏輯**：
-  - **自動開門**：藍牙連接 + 人體靠近（GPIO 33 觸發）時自動開門。
-  - **自動鎖門**：藍牙斷開時，延遲 5 秒後自動鎖門。
+  - **自動開門**：`key_link` 啟用、ACC 關閉，且藍牙穩定連線 1.5 秒後自動開門（每次藍牙連線只觸發一次）。
+  - **自動鎖門**：自動開門後藍牙斷線，且距離開門已超過 5 秒，即自動鎖門。
   - **鑰匙電源控制**：藍牙連接且 `key_link` 啟用時，自動開啟鑰匙電源（POWER_PIN）。
   - **電池通電**：藍牙連接時，自動開啟備用電源（R1_PIN）。
+
+- **AP 設定模式與 OTA**：
+  - 每次開機自動開啟 AP 10 分鐘（逾時自動關閉，可用 `wake-ap` 指令重新開啟）。
+  - 網頁可修改 WiFi、MQTT、User/Device ID、開關窗延時，設定存入 Flash。
+  - 支援 ElegantOTA 網頁韌體更新（`/update`）。
+
+- **穩定性**：每 1 小時自動重啟一次。
 
 - **省電模式**：WiFi Modem Sleep + MQTT KeepAlive 機制，降低待機功耗。
 
@@ -43,7 +47,6 @@
 |------|---------|------|
 | 藍牙偵測 | GPIO 34 | 手機藍牙連接狀態 (High: 已連接) |
 | ACC 偵測 | GPIO 35 | 汽車點火狀態 (High: 發動中) |
-| 人體偵測 | GPIO 33 | 人體/敲擊傳感器 (High: 觸發) |
 | 門鎖繼電器 | GPIO 18 | 控制車門上鎖 |
 | 發車繼電器 | GPIO 19 | 控制引擎啟動 |
 | 開門繼電器 | GPIO 23 | 控制車門解鎖 |
@@ -59,19 +62,21 @@
 - **MQTT 配置**：伺服器地址、埠號、帳號密碼
 - **OwnTracks 配置**：使用者 ID、設備 ID
 - **Wi-Fi 配置**：SSID 和密碼
-- **上報 URL**：包含發動、熄火、鎖門、開門、關窗、開窗等狀態上報端點
+- **AP 配置**：AP 模式的 SSID 和密碼
+- **上報 URL**：包含熄火、鎖門、開門、關窗、開窗等狀態上報端點
+
+> 以上為預設值；若在 AP 網頁中修改過設定，會以 Flash 中的設定為準。
 
 #### `keyless-hub.ino` - 主程式
 包含以下主要函式：
 
 | 函式 | 說明 |
 |------|------|
-| `setup()` | 系統初始化，GPIO 配置、WiFi 連接、MQTT 訂閱、啟用 Modem Sleep |
-| `loop()` | 主循環，MQTT 連線維護、GPIO 狀態檢查 |
-| `callback()` | MQTT 訊息接收處理，解析 `boot`, `lock`, `unlock`, `key_on/off`, `window_open/close` |
-| `checkPinStates()` | GPIO 狀態檢查與邏輯處理（ACC 變化、藍牙狀態、鑰匙電源控制） |
-| `checkOpenDoor()` | 開門條件驗證（3 秒內確認人體感應） |
-| `setup_wifi()` | WiFi 連接與 Modem Sleep 啟用 (`WiFi.setSleep(true)`) |
+| `setup()` | 系統初始化：載入設定、開啟 AP、GPIO 配置、WiFi 連接、MQTT 設定 |
+| `loop()` | 主循環：每小時自動重啟、AP 網頁處理與逾時關閉、MQTT 連線維護、GPIO 狀態檢查 |
+| `callback()` | MQTT 訊息接收處理，解析 `boot`, `lock`, `unlock`, `key_on/off`, `window_open/close`, `wake-ap`, `reset` |
+| `checkPinStates()` | GPIO 狀態檢查與邏輯處理（ACC 變化、藍牙狀態、自動開門/鎖門、鑰匙電源控制） |
+| `setup_wifi()` | WiFi 連接（AP+STA 模式）與 Modem Sleep 啟用 (`WiFi.setSleep(true)`) |
 | `reconnect()` | MQTT 斷線重連機制，包含 WiFi 狀態檢查 |
 | `triggerBoot()` | 執行發動流程（包含電源切換與繼電器控制） |
 | `unlockDoor()` | 執行開門流程 |
@@ -79,31 +84,37 @@
 | `closeWindow()` | 執行關窗流程（模擬長按鎖門） |
 | `OpenWindow()` | 執行開窗流程（模擬長按開門） |
 | `SendCarPowerMsg()` | 透過 HTTP GET 上報狀態至伺服器 |
-| `reconnectOBD()` | OBD MQTT 斷線重連機制（每 5 秒嘗試一次，非阻塞） |
-| `webSocketEvent()` | 處理 WebSocket 連線、斷線及收到數據後的 MQTT 轉發 |
+| `loadSettings()` / `saveSettings()` | 從 Flash 讀取 / 寫入設定 |
+| `startAP()` | 開啟 AP 與設定網頁、ElegantOTA |
+| `handleRoot()` / `handleSave()` | 設定網頁顯示 / 儲存後重啟 |
 
 ## 程式運作流程
 
 ```
 ┌─────────────────────────────────────────────────────────────┐
 │                    系統初始化 (Setup)                         │
-│  GPIO → WiFi → MQTT → 訂閱 owntracks/{USER_ID}/{DEVICE_ID}   │
+│  載入設定 → 開啟 AP (10 分鐘) → GPIO → WiFi → MQTT          │
 └─────────────────────────────────────────────────────────────┘
                            ↓
 ┌─────────────────────────────────────────────────────────────┐
 │                     主循環 (Loop)                            │
 │                                                             │
 │  ┌──────────────────────────────────────────────────────┐   │
-│  │ 1. MQTT 連線維護 (reconnect + client.loop)            │    │
+│  │ 0. 已運行 1 小時 → 自動重啟                           │   │
+│  │    AP 開啟中 → 處理網頁請求，逾時 10 分鐘關閉 AP       │   │
+│  └──────────────────────────────────────────────────────┘   │
+│                           ↓                                 │
+│  ┌──────────────────────────────────────────────────────┐   │
+│  │ 1. MQTT 連線維護 (reconnect + client.loop)            │   │
 │  └──────────────────────────────────────────────────────┘   │
 │                           ↓                                 │
 │  ┌──────────────────────────────────────────────────────┐   │
 │  │ 2. GPIO 狀態檢查 (checkPinStates)                     │   │
-│  │    • ACC 變化檢測 → 上報狀態                            │   │
-│  │    • 藍牙狀態 → 控制 R1_PIN (電池通電)                  │   │
-│  │    • 藍牙 + key_link → 控制 POWER_PIN (鑰匙電源)        │   │
-│  │    • 開門邏輯：藍牙 + 人體靠近                           │   │
-│  │    • 鎖門邏輯：藍牙斷開後 5 秒                           │   │
+│  │    • ACC ON→OFF → 上報熄火                            │   │
+│  │    • 藍牙狀態 → 控制 R1_PIN (電池通電)                │   │
+│  │    • 藍牙 + key_link → 控制 POWER_PIN (鑰匙電源)      │   │
+│  │    • 開門邏輯：藍牙穩定 1.5 秒 + key_link + ACC 關閉  │   │
+│  │    • 鎖門邏輯：自動開門後藍牙斷線（距開門 ≥5 秒）     │   │
 │  └──────────────────────────────────────────────────────┘   │
 │                           ↓                                 │
 │  ┌──────────────────────────────────────────────────────┐   │
@@ -122,6 +133,8 @@
 │  • key_on/off   → 切換鑰匙連結狀態                          │
 │  • window_open  → 執行開窗                                  │
 │  • window_close → 執行關窗                                  │
+│  • wake-ap      → 重新開啟 AP 10 分鐘                       │
+│  • reset        → 重啟 ESP32                                │
 └────────────────────────────────────────────────────────────┘
 ```
 
@@ -156,6 +169,12 @@
 #define WIFI_PASSWORD "pass"     // Wi-Fi 密碼
 ```
 
+#### AP 模式設定
+```cpp
+#define AP_SSID "nx4_obd_relay"  // AP 名稱
+#define AP_PASS "12345678"       // AP 密碼（至少 8 碼）
+```
+
 #### OwnTracks 使用者資訊
 ```cpp
 #define USER_ID "id"                   // OwnTracks 使用者 ID
@@ -165,7 +184,6 @@
 
 #### 上報狀態 URL
 ```cpp
-#define URL_CAR_BOOT "http://..."      // 汽車發動
 #define URL_CAR_SHUTDOWN "http://..."  // 汽車關閉
 #define URL_LOCK_DOOR "http://..."     // 鎖門
 #define URL_OPEN_DOOR "http://..."     // 開門
@@ -181,8 +199,11 @@
 本專案使用以下 Arduino 庫：
 - **WiFi**（ESP32 內建）
 - **HTTPClient**（ESP32 內建）
+- **WebServer**（ESP32 內建）
+- **Preferences**（ESP32 內建）
 - **base64**
 - **PubSubClient**（用於 MQTT）
+- **ElegantOTA**（網頁 OTA 更新）
 
 可使用 `arduino-cli` 查詢已安裝的庫：
 ```bash
@@ -216,6 +237,7 @@ arduino-cli lib list
    ```bash
    arduino-cli lib install "PubSubClient"
    arduino-cli lib install "base64"
+   arduino-cli lib install "ElegantOTA"
    ```
 
 ### 編譯
@@ -289,31 +311,33 @@ arduino-cli monitor -p /dev/cu.usbserial-14120 -c baudrate=115200
 - **短循環延遲**：Loop 中僅 10ms 延遲，CPU 空閒時 WiFi 自動進入省電模式
 
 ### MQTT 連線維護
-- 連線成功後自動訂閱 `owntracks/mt/cmd` 頻道
+- 連線成功後自動訂閱 `owntracks/{USER_ID}/{DEVICE_ID}` 頻道（例如 `owntracks/mt/cmd`）
 - 如果 WiFi 斷開，自動重連 WiFi 再連 MQTT
-- 若 MQTT 連線失敗，5 秒後重試
+- 若 MQTT 連線失敗，等待 5 秒後重試（此期間會阻塞主循環）
 
 ### GPIO 狀態檢查
 - **ACC 監測**：檢測汽車點火狀態變化，並自動上報至伺服器。
-- **去抖動**：ACC 變化後延遲 50ms 再確認，防止誤觸發。
+- **去抖動**：ACC 與藍牙狀態變化後延遲 50ms 再確認，防止誤觸發。
 - **藍牙連動**：
   - 當藍牙連接時，`R1_PIN` (GPIO 27) 會通電（電池通電）。
   - 當藍牙連接且 `key_link` 狀態為 1 時，`POWER_PIN` (GPIO 26) 會通電（鑰匙電源）。
-- **開門邏輯**：需同時滿足藍牙連接、ACC 關閉、人體靠近（GPIO 33 在 3 秒內觸發）。
-- **鎖門邏輯**：藍牙斷開後等待 5 秒，再次確認藍牙離開後執行鎖門動作。
+- **開門邏輯**：需同時滿足 `key_link` 啟用、ACC 關閉、藍牙穩定連線 ≥1.5 秒、本次連線尚未自動開門過，且距上次鎖門 ≥5 秒。
+- **鎖門邏輯**：曾自動開門後藍牙斷線，且距開門 ≥5 秒，立即執行鎖門。
 
-### OBD 數據轉發機制
-- **WebSocket 接收**：監聽 Port 81，接收來自本地裝置（如平板或手機）的原始 OBD 數據。
-- **異步轉發**：所有接收到的數據會立即透過 `obdClient` 發布至雲端 MQTT，實現遠端監控。
-- **穩定性**：具備獨立的連線維護機制 (`reconnectOBD`)，即使 OBD MQTT 斷線也補會影響主要車控邏輯。
+### AP 設定模式與 OTA
+- 開機時自動開啟 AP（`AP_SSID` / `AP_PASS`），10 分鐘後自動關閉；可透過 MQTT `wake-ap` 指令重新開啟。
+- 連上 AP 後以瀏覽器開啟 AP IP（通常為 `192.168.4.1`），可修改 WiFi、MQTT、User/Device ID、開窗/關窗延時，儲存後自動重啟。
+- 設定寫入 Flash（Preferences），優先於 `config.h` 的預設值。
+- 韌體可於 `/update` 透過 ElegantOTA 網頁上傳更新。
 
 ### 繼電器控制
 - 所有繼電器高電位為關閉，低電位為啟動。
 - 每個動作完成後恢復初始狀態。
 - **發動流程**：開啟鑰匙電源 → 鎖門脈衝 → 啟動馬達 (3秒) → 關閉鑰匙電源。
 - **窗戶控制**：
-  - **關窗**：模擬「按一下鎖門」後「長按鎖門 5 秒」。
-  - **開窗**：模擬「按一下開門」後「長按開門 3 秒」。
+  - **關窗**：模擬「按一下鎖門」後「長按鎖門」（預設 5 秒，可於 AP 網頁調整）。
+  - **開窗**：模擬「按一下開門」後「長按開門」（預設 1.5 秒，可於 AP 網頁調整）。
+- ACC 為發動狀態時，所有車控動作皆不執行。
 
 ## 故障排查
 
@@ -330,11 +354,13 @@ arduino-cli monitor -p /dev/cu.usbserial-14120 -c baudrate=115200
 
 系統透過串列埠輸出調試訊息（波特率 115200）：
 ```
-系統啟動完成，進入 Modem Sleep 監聽模式
+啟動 AP 模式...
+AP IP 位址: 192.168.4.1
 Connecting to <YOUR_WIFI_SSID>
 WiFi 連接成功
 IP: <YOUR_IP_ADDRESS>
 Modem Sleep 已啟用
+系統啟動完成，進入 Modem Sleep 監聽模式
 Attempting MQTT connection...connected
 已訂閱頻道: owntracks/<USER_ID>/<DEVICE_ID>
 ```
@@ -350,7 +376,7 @@ Attempting MQTT connection...connected
 
 ## 版本歷史
 
-### v9（當前版本）
+### v9
 - ✅ 集成 MQTT 作為主要控制方式
 - ✅ 提取配置到獨立 `config.h`
 - ✅ 實現 Modem Sleep 省電模式
@@ -358,7 +384,16 @@ Attempting MQTT connection...connected
 - ✅ 關鍵動作流程完成
 - ✅ 自動化開門/鎖門邏輯
 
-### v10（當前版本）
+### v10
 - ✅ 新增 WebSocket Server (Port 81)
 - ✅ 實現獨立的 OBD 數據 MQTT 轉發機制
 - ✅ 強化 MQTT 連線穩定性與非阻塞重連
+
+### v11（當前版本）
+- ❌ 移除 WebSocket Server 與 OBD 數據 MQTT 轉發
+- ❌ 移除人體感測（GPIO 33），自動開門改為藍牙穩定連線判斷
+- ✅ AP 設定網頁（WiFi / MQTT / 開關窗延時）+ Flash 儲存
+- ✅ ElegantOTA 網頁韌體更新
+- ✅ 開機 AP 10 分鐘逾時關閉，新增 `wake-ap`、`reset` 指令
+- ✅ 每 1 小時自動重啟
+- ✅ 調整 GPIO 腳位以避開 strapping pins
