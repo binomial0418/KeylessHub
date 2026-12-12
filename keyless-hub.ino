@@ -49,6 +49,13 @@ String pref_device_id = DEVICE_ID;
 // ====== OwnTracks/Command 設定 ======
 String topic_cmd = "owntracks/" + pref_user_id + "/" + pref_device_id;
 
+// ====== 指令回報與在線狀態 ======
+// ack：每筆指令的處理狀態（retain，保留最新一筆），JSON：
+//   {"id":"a1b2c3d4","cmd":"lock","status":"received|done|skipped|unsupported","reason":"acc_on",...}
+// status：online / offline / restarting（retain；offline 由 broker 以 LWT 發出）
+String topic_ack = "keylesshub/" + pref_user_id + "/ack";
+String topic_status = "keylesshub/" + pref_user_id + "/status";
+
 int open_window_delay = 1500;
 int close_window_delay = 5000;
 
@@ -69,13 +76,16 @@ WebServer server(80);
 void setup_wifi();
 void reconnect();
 void callback(char *topic, byte *payload, unsigned int length);
-void triggerBoot();
-void unlockDoor();
-void lockDoor();
-void closeWindow(); // 關窗
-void OpenWindow();  // 開窗
+bool triggerBoot();
+bool unlockDoor();
+bool lockDoor();
+bool closeWindow(); // 關窗
+bool OpenWindow();  // 開窗
 void SendCarPowerMsg(int sts);
 void checkPinStates();
+void publishAck(const String &id, const String &cmd, const char *status,
+                const char *reason);
+void restartDevice();
 
 // --- 新增函式宣告 ---
 void startAP();
@@ -137,8 +147,7 @@ void loop() {
   // --- 每 1 小時自動重啟 ---
   if (millis() - lastAutoResetAt >= AUTO_RESET_INTERVAL_MS) {
     Serial.println("到達 1 小時，自動重啟裝置...");
-    delay(50); // 讓序列訊息有機會送出
-    ESP.restart();
+    restartDevice();
   }
 
   // --- AP 模式處理 ---
@@ -169,43 +178,112 @@ void loop() {
 
 // ------------------ 邏輯功能區 ------------------
 
-// [修改 2] 處理 MQTT 收到的訊息 (取代原本 bootCar 的 HTTP GET)
+// 處理 MQTT 收到的訊息
+// 格式：「指令」或「指令#id」（id 由 tucsonLink 產生，回報時原樣帶回）
+// 指令須完全相符（2026-12-12 起；原本是子字串比對，key_off_refresh 會被當成 key_off）
 void callback(char *topic, byte *payload, unsigned int length) {
   Serial.print("收到指令 [");
   Serial.print(topic);
   Serial.print("]: ");
 
   String msg = "";
-  for (int i = 0; i < length; i++) {
+  for (unsigned int i = 0; i < length; i++) {
     msg += (char)payload[i];
   }
   Serial.println(msg);
 
-  // 解析mqtt指令
-  if (msg.indexOf("boot") != -1) {
-    triggerBoot();
-  } else if (msg.indexOf("lock") != -1 && msg.indexOf("unlock") == -1) {
-    lockDoor();
-  } else if (msg.indexOf("unlock") != -1) {
-    unlockDoor();
-  } else if (msg.indexOf("key_on") != -1) {
+  String cmd = msg;
+  String id = "";
+  int sep = msg.indexOf('#');
+  if (sep >= 0) {
+    cmd = msg.substring(0, sep);
+    id = msg.substring(sep + 1);
+  }
+  cmd.trim();
+  cmd.toLowerCase();
+  id.trim();
+
+  // App 背景同步（link_sync_on／off）：不動作也不回報，避免每 30 秒洗 ack
+  if (cmd.startsWith("link_sync")) {
+    return;
+  }
+
+  bool known = cmd == "boot" || cmd == "lock" || cmd == "unlock" ||
+               cmd == "key_on" || cmd == "key_off" || cmd == "window_open" ||
+               cmd == "window_close" || cmd == "wake-ap" || cmd == "reset";
+  if (!known) {
+    publishAck(id, cmd, "unsupported", "");
+    return;
+  }
+
+  // 先回報已收到，再執行（動作最長約 5 秒）
+  publishAck(id, cmd, "received", "");
+
+  bool done = true;
+  if (cmd == "boot") {
+    done = triggerBoot();
+  } else if (cmd == "lock") {
+    done = lockDoor();
+  } else if (cmd == "unlock") {
+    done = unlockDoor();
+  } else if (cmd == "key_on") {
     key_link = 1;
     Serial.println("key_link set to 1");
-  } else if (msg.indexOf("key_off") != -1) {
+  } else if (cmd == "key_off") {
     key_link = 0;
     Serial.println("key_link set to 0");
-  } else if (msg.indexOf("window_open") != -1) {
-    OpenWindow();
-  } else if (msg.indexOf("window_close") != -1) {
-    closeWindow();
-  } else if (msg.indexOf("wake-ap") != -1) {
+  } else if (cmd == "window_open") {
+    done = OpenWindow();
+  } else if (cmd == "window_close") {
+    done = closeWindow();
+  } else if (cmd == "wake-ap") {
     Serial.println("收到 wake-ap 指令，準備執行 startAP()...");
     startAP();
-  } else if (msg.indexOf("reset") != -1) {
+  } else if (cmd == "reset") {
     Serial.println("收到重啟指令，準備執行 ESP.restart()...");
-    delay(100);
-    ESP.restart();
+    publishAck(id, cmd, "done", "");
+    restartDevice();
   }
+
+  // 動作函式只會因 ACC ON（引擎發動中）而略過
+  publishAck(id, cmd, done ? "done" : "skipped", done ? "" : "acc_on");
+}
+
+// 只保留英數與 _ -，避免組 JSON 時被引號破壞
+static String sanitizeToken(const String &in, unsigned int maxLen) {
+  String out = "";
+  for (unsigned int i = 0; i < in.length() && out.length() < maxLen; i++) {
+    char c = in[i];
+    if (isalnum((unsigned char)c) || c == '_' || c == '-')
+      out += c;
+  }
+  return out;
+}
+
+// 發布指令處理狀態到 topic_ack（retain）
+void publishAck(const String &id, const String &cmd, const char *status,
+                const char *reason) {
+  if (!client.connected())
+    return;
+  String json = "{\"id\":\"" + sanitizeToken(id, 16) + "\",\"cmd\":\"" +
+                sanitizeToken(cmd, 24) + "\",\"status\":\"" + status +
+                "\",\"reason\":\"" + reason +
+                "\",\"acc\":" + String(digitalRead(checkAccPin)) +
+                ",\"uptime\":" + String(millis() / 1000) +
+                ",\"rssi\":" + String(WiFi.RSSI()) + "}";
+  client.publish(topic_ack.c_str(), json.c_str(), true);
+  Serial.println("ack: " + json);
+}
+
+// 重啟前先發 restarting 並正常斷線（正常 DISCONNECT 不會觸發 LWT）
+void restartDevice() {
+  if (client.connected()) {
+    client.publish(topic_status.c_str(), "restarting", true);
+    client.loop();
+    client.disconnect();
+  }
+  delay(100); // 讓封包與序列訊息送出
+  ESP.restart();
 }
 
 // 綜合狀態檢查函式 (在 loop 中執行)
@@ -326,13 +404,20 @@ void reconnect() {
   if (!client.connected()) {
     Serial.print("Attempting MQTT connection...");
 
-    // 產生隨機 Client ID
-    String clientId = "ESP32-Car-" + String(random(0xffff), HEX);
+    // 固定 Client ID（MAC 後 3 碼）：重連時 broker 會直接接手舊連線，
+    // 不會像隨機 ID 那樣讓舊連線拖到逾時才斷
+    uint8_t mac[6];
+    WiFi.macAddress(mac);
+    char clientId[24];
+    snprintf(clientId, sizeof(clientId), "ESP32-Car-%02x%02x%02x", mac[3],
+             mac[4], mac[5]);
 
-    // 使用設定的帳號密碼連線
-    if (client.connect(clientId.c_str(), pref_mqtt_user.c_str(),
-                       pref_mqtt_pass.c_str())) {
+    // 使用設定的帳號密碼連線；LWT：異常斷線時 broker 發 offline（retain）
+    if (client.connect(clientId, pref_mqtt_user.c_str(),
+                       pref_mqtt_pass.c_str(), topic_status.c_str(), 1, true,
+                       "offline")) {
       Serial.println("connected");
+      client.publish(topic_status.c_str(), "online", true);
 
       // 連線成功後，重新訂閱命令頻道
       client.subscribe(topic_cmd.c_str());
@@ -348,9 +433,9 @@ void reconnect() {
 
 // --- 動作執行函式 ---
 
-void triggerBoot() {
+bool triggerBoot() {
   if (digitalRead(checkAccPin) == HIGH)
-    return;
+    return false;
   is_acting = true;
   Serial.println("引擎啟動");
   digitalWrite(POWER_PIN, HIGH);
@@ -364,11 +449,12 @@ void triggerBoot() {
   digitalWrite(RELAY_PIN_BOOT, HIGH);
   digitalWrite(POWER_PIN, LOW);
   is_acting = false;
+  return true;
 }
 
-void unlockDoor() {
+bool unlockDoor() {
   if (digitalRead(checkAccPin) == HIGH)
-    return;
+    return false;
   is_acting = true;
   Serial.println("open door..");
   preAct = 1;
@@ -382,13 +468,14 @@ void unlockDoor() {
   digitalWrite(POWER_PIN, LOW);
   SendCarPowerMsg(3);
   is_acting = false;
+  return true;
 }
 
-void lockDoor() {
+bool lockDoor() {
   // if (digitalRead(checkAccPin) == HIGH || digitalRead(checkBluePin) == HIGH)
   //   return;
   if (digitalRead(checkAccPin) == HIGH)
-    return;
+    return false;
   is_acting = true;
   Serial.println("lock door");
   preAct = 0;
@@ -403,12 +490,13 @@ void lockDoor() {
   digitalWrite(POWER_PIN, LOW);
   SendCarPowerMsg(2);
   is_acting = false;
+  return true;
 }
 
-void closeWindow() // 關窗
+bool closeWindow() // 關窗
 {
   if (digitalRead(checkAccPin) == HIGH)
-    return;
+    return false;
   is_acting = true;
   Serial.println("close window");
   preAct = 0;
@@ -426,12 +514,13 @@ void closeWindow() // 關窗
   digitalWrite(POWER_PIN, LOW);
   SendCarPowerMsg(4);
   is_acting = false;
+  return true;
 }
 
-void OpenWindow() // 開窗
+bool OpenWindow() // 開窗
 {
   if (digitalRead(checkAccPin) == HIGH)
-    return;
+    return false;
   is_acting = true;
   Serial.println("open window");
   preAct = 0;
@@ -449,6 +538,7 @@ void OpenWindow() // 開窗
   digitalWrite(POWER_PIN, LOW);
   SendCarPowerMsg(5);
   is_acting = false;
+  return true;
 }
 
 // 保留原 HTTP 發送功能 (只負責上報狀態，不負責接收命令)
@@ -500,6 +590,8 @@ void loadSettings() {
 
   // 更新 MQTT Topic
   topic_cmd = "owntracks/" + pref_user_id + "/" + pref_device_id;
+  topic_ack = "keylesshub/" + pref_user_id + "/ack";
+  topic_status = "keylesshub/" + pref_user_id + "/status";
 }
 
 void saveSettings() {
